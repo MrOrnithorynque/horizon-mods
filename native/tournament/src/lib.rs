@@ -102,13 +102,7 @@ impl Hooks for Mod {
             .instance_dir()
             .join("horizon-mod-data")
             .join("tournament");
-        state::set(match State::load(dir) {
-            Ok(state) => Some(state),
-            Err(e) => {
-                eprintln!("[tournament] off until this is fixed and the server restarted: {e}");
-                None
-            }
-        });
+        state::set(Some(State::load(dir)));
     }
 
     fn world_lifecycle(
@@ -187,10 +181,13 @@ impl Hooks for Mod {
         event: &mut mod_api::PlayerLoggedInEvent<'_>,
     ) {
         let uuid = event.player;
-        let entity = host.player(uuid).map_or(0, |p| p.entity().id());
+        let player = host.player(uuid);
+        let entity = player.map_or(0, |p| p.entity().id());
+        // Not readable yet: the job looks again.
+        let marked = player.is_none_or(|p| fighter::is_marked(host, p).unwrap_or(true));
         with(|s| {
             s.away.remove(&uuid);
-            if s.vault.has(uuid) {
+            if marked || s.vault.has(uuid) {
                 s.game.hold(uuid);
                 let inside = Inside {
                     entity,

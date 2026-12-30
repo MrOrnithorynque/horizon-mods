@@ -74,21 +74,26 @@ impl Vault {
         store::read_json(&self.path(uuid))
     }
 
-    /// Whether a join has to look at this player.
+    /// Whether a join has to look at this player. A folder that can't be read counts.
     pub fn has(&self, uuid: u128) -> bool {
-        self.path(uuid).exists()
+        self.path(uuid).try_exists().unwrap_or(true)
     }
 
-    pub fn save(&self, uuid: u128, saved: &Saved) -> Result<(), String> {
-        // Things not given back yet are never written over.
-        if matches!(self.load(uuid)?, Some(old) if !old.returned) {
-            return Err("their own things are still saved from before".into());
+    /// An error while things not given back yet are here: those are never written over.
+    pub fn may_save(&self, uuid: u128) -> Result<(), String> {
+        match self.load(uuid)? {
+            Some(old) if !old.returned => {
+                Err("their own things are still saved from before".into())
+            }
+            _ => Ok(()),
         }
-        let path = self.path(uuid);
-        store::write_json(&path, saved).inspect_err(|_| {
-            // They keep their things: a file that did get there must not hold up the next match.
-            let _ = std::fs::remove_file(&path);
-        })
+    }
+
+    /// On an error the file from the match before may still be here, and has to stay: the player's
+    /// own file can be from when they held that match's kit.
+    pub fn save(&self, uuid: u128, saved: &Saved) -> Result<(), String> {
+        self.may_save(uuid)?;
+        store::write_json(&self.path(uuid), saved)
     }
 
     pub fn returned(&self, uuid: u128, mut saved: Saved) -> Result<(), String> {
@@ -99,7 +104,10 @@ impl Vault {
     /// What a joining player gets back, or None when their own file is the right one.
     pub fn joined(&self, uuid: u128, marked: bool) -> Result<Option<Saved>, String> {
         let Some(saved) = self.load(uuid)? else {
-            return Ok(None);
+            return match marked {
+                true => Err(format!("{} is missing", self.path(uuid).display())),
+                false => Ok(None),
+            };
         };
         if marked {
             return Ok(Some(saved));
@@ -215,6 +223,24 @@ mod tests {
         vault.returned(1, things("a")).unwrap();
         vault.save(1, &things("b")).unwrap();
         assert_eq!(vault.load(1).unwrap(), Some(things("b")));
+    }
+
+    #[test]
+    fn a_failed_second_entry_keeps_the_first_ones_things() {
+        let (_dir, vault) = vault("second");
+        vault.save(1, &things("a")).unwrap();
+        vault.returned(1, things("a")).unwrap();
+        std::fs::create_dir(vault.path(1).with_extension("json.tmp")).unwrap();
+        assert!(vault.save(1, &things("b")).is_err());
+        let back = vault.joined(1, true).unwrap().expect("still there");
+        assert_eq!(back.slots, things("a").slots);
+    }
+
+    #[test]
+    fn a_player_with_the_kit_but_no_file_is_an_error() {
+        let (_dir, vault) = vault("missing");
+        assert!(vault.joined(1, true).is_err());
+        assert_eq!(vault.joined(1, false), Ok(None));
     }
 
     #[test]

@@ -5,10 +5,10 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let temp = path.with_extension("json.tmp");
     let write = || -> io::Result<()> {
         let dir = path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
-        let temp = path.with_extension("json.tmp");
         let mut file = File::create(&temp)?;
         file.write_all(&serde_json::to_vec_pretty(value)?)?;
         file.sync_all()?;
@@ -18,7 +18,10 @@ pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Str
         File::open(dir)?.sync_all()?;
         Ok(())
     };
-    write().map_err(|e| format!("{}: {e}", path.display()))
+    write().map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        format!("{}: {e}", path.display())
+    })
 }
 
 /// None when there is no such file, an error when it is there but can't be read.

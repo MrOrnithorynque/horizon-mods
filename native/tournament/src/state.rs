@@ -144,11 +144,15 @@ pub struct State {
     dir: PathBuf,
     pub vault: Vault,
     pub setup: Setup,
+    /// Why setup.json can't be read. No tournament then, but saved things still go back.
+    broken: Option<String>,
     pub game: Game,
     pub outbox: Vec<Out>,
     pub jobs: Vec<(u128, Job)>,
     /// Being handed a tossed stack back: what doesn't fit isn't returned again.
     pub giving: HashSet<u128>,
+    /// Whose jobs wait until this tick: the disk refused one.
+    pub retry_at: HashMap<u128, u64>,
     pub inside: HashMap<u128, Inside>,
     /// Left the server while inside: what a combat log makes them drop isn't theirs.
     pub away: HashSet<u128>,
@@ -159,23 +163,48 @@ pub struct State {
 }
 
 impl State {
-    pub fn load(dir: PathBuf) -> Result<Self, String> {
-        Ok(Self {
+    pub fn load(dir: PathBuf) -> Self {
+        let (setup, broken) = match store::read_json::<Setup>(&dir.join("setup.json")) {
+            Ok(setup) => (setup.unwrap_or_default(), None),
+            Err(e) => (Setup::default(), Some(e)),
+        };
+        if let Some(e) = &broken {
+            eprintln!(
+                "[tournament] no tournaments until this is fixed and the server restarted: {e}"
+            );
+        }
+        Self {
             vault: Vault::new(&dir),
-            setup: store::read_json(&dir.join("setup.json"))?.unwrap_or_default(),
+            setup,
+            broken,
             dir,
             game: Game::default(),
             outbox: Vec::new(),
             jobs: Vec::new(),
             giving: HashSet::new(),
+            retry_at: HashMap::new(),
             inside: HashMap::new(),
             away: HashSet::new(),
             watching: HashMap::new(),
             last_hit: HashMap::new(),
-        })
+        }
+    }
+
+    fn check_setup(&self) -> Result<(), String> {
+        match &self.broken {
+            Some(_) => Err("setup.json can't be read: see the server log".into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a tournament can be held.
+    pub fn ready(&self) -> Result<(), String> {
+        self.check_setup()?;
+        self.setup.ready()
     }
 
     pub fn change_setup(&mut self, change: impl FnOnce(&mut Setup)) -> Result<(), String> {
+        self.check_setup()?;
         let mut setup = self.setup.clone();
         change(&mut setup);
         store::write_json(&self.dir.join("setup.json"), &setup)?;
@@ -273,7 +302,7 @@ mod tests {
 
     #[test]
     fn only_the_opponent_and_ownerless_damage_hurt_a_fighter() {
-        let mut state = State::load(PathBuf::from("/nonexistent/tournament")).unwrap();
+        let mut state = State::load(PathBuf::from("/nonexistent/tournament"));
         let game = &mut state.game;
         game.open().unwrap();
         game.join(1, "A").unwrap();
@@ -304,5 +333,19 @@ mod tests {
         assert!(!state.harmless(98, 99), "nobody of ours");
         state.game.cancel().unwrap();
         assert!(state.harmless(11, 12), "over");
+    }
+
+    #[test]
+    fn a_damaged_setup_stops_tournaments_but_not_returns() {
+        let dir = std::env::temp_dir().join(format!("tournament-{}-setup", std::process::id()));
+        std::fs::create_dir_all(dir.join("players")).unwrap();
+        std::fs::write(dir.join("setup.json"), "{").unwrap();
+        std::fs::write(dir.join("players").join(format!("{:032x}.json", 1)), "{}").unwrap();
+        let mut state = State::load(dir.clone());
+        assert!(state.ready().is_err() && state.vault.has(1));
+        assert!(state.change_setup(|s| s.radius = 5.0).is_err());
+        let kept = std::fs::read_to_string(dir.join("setup.json")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(kept, "{", "never written over");
     }
 }

@@ -58,6 +58,13 @@ written to `horizon-mod-data/tournament/players/<uuid>.json`. They get all of it
 hit, so that a combat log doesn't take it for an escape. A player who left, or was on when the server stopped or
 crashed, gets it back when they next join. A tournament doesn't survive a restart.
 
+A player with an item on their cursor or in the inventory's crafting grid is asked to close their inventory first, both
+before the kit and before they get their things back.
+
+If a player's file is missing or damaged while they hold the kit, they keep waiting and the log says so. Put the file
+back (from a backup) and they get their things within a second. If `setup.json` is damaged, no tournament can be opened
+until it is fixed and the server restarted, but players still get their things back.
+
 ## Limits
 
 - Don't remove the mod while a player's file is still in that folder: only the mod can give the items back.

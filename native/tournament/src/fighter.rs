@@ -141,7 +141,7 @@ pub fn place(host: &dyn ServerHost, uuid: u128) -> Result<Place, String> {
     find().ok_or_else(|| "Your position can't be read.".into())
 }
 
-fn is_marked(host: &dyn ServerHost, player: PlayerRef) -> Result<bool, String> {
+pub fn is_marked(host: &dyn ServerHost, player: PlayerRef) -> Result<bool, String> {
     let data = player
         .persistent_data(host)
         .ok_or("the player's data can't be read")?;
@@ -277,12 +277,17 @@ enum Ran {
     Done,
     /// Try again in a moment, with what to tell the player meanwhile.
     Later(Option<&'static str>),
+    /// The disk refused: try again in a second.
+    Refused(Option<&'static str>),
 }
 
 /// Does the jobs of the players run here, and keeps everyone inside where they belong.
 pub fn tick(host: &mut dyn ServerHost) {
     let Some((mut waiting, inside)) = with(|s| {
-        let waiting: Vec<u128> = s.jobs.iter().map(|j| j.0).collect();
+        let now = s.game.now();
+        s.retry_at.retain(|_, at| now < *at);
+        let ready = s.jobs.iter().filter(|j| !s.retry_at.contains_key(&j.0));
+        let waiting: Vec<u128> = ready.map(|j| j.0).collect();
         (waiting, s.inside.keys().copied().collect::<Vec<_>>())
     }) else {
         return;
@@ -298,16 +303,23 @@ pub fn tick(host: &mut dyn ServerHost) {
             let at = s.jobs.iter().position(|j| j.0 == uuid)?;
             Some(s.jobs.remove(at).1)
         }) {
-            if let Ran::Later(tell) = run(host, player, &job) {
-                let second = with(|s| {
-                    s.jobs.insert(0, (uuid, job));
-                    s.game.now().is_multiple_of(20)
-                });
-                if let (Some(true), Some(line)) = (second, tell) {
-                    let _ = player.action_bar(host, messages::text(line));
+            let (refused, tell) = match run(host, player, &job) {
+                Ran::Done => continue,
+                Ran::Later(tell) => (false, tell),
+                Ran::Refused(tell) => (true, tell),
+            };
+            let second = with(|s| {
+                s.jobs.insert(0, (uuid, job));
+                let now = s.game.now();
+                if refused {
+                    s.retry_at.insert(uuid, now + 20);
                 }
-                break;
+                refused || now.is_multiple_of(20)
+            });
+            if let (Some(true), Some(line)) = (second, tell) {
+                let _ = player.action_bar(host, messages::text(line));
             }
+            break;
         }
     }
     for uuid in inside {
@@ -317,15 +329,24 @@ pub fn tick(host: &mut dyn ServerHost) {
     }
 }
 
-const CURSOR: &str = "&ePut down the item on your cursor (close your inventory)";
+const LOOSE: &str = "&eClose your inventory (an item is on your cursor or in its crafting grid)";
 
-/// Whether an item hangs on the player's cursor, where no slot shows it.
-fn holds_on_cursor(host: &dyn ServerHost, player: PlayerRef) -> bool {
-    player
-        .container_menu(host)
-        .and_then(|m| m.carried(host))
-        .flatten()
-        .is_some()
+/// Whether an item is on the player's cursor or in the inventory's crafting grid, which no
+/// inventory slot shows. It would change sides with the kit. Any other menu is closed first.
+fn has_loose_items(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let_go(host, player);
+    let Some(menu) = player.container_menu(host) else {
+        return true;
+    };
+    menu.container_id(host) != Some(0)
+        || menu.carried(host) != Some(None)
+        // 0 is what the grid makes.
+        || (1..=4).any(|cell| menu.slot(host, cell) != Some(None))
+}
+
+/// About every 10 seconds, for what is tried again each second.
+fn is_time_to_log() -> bool {
+    with(|s| s.game.now() % 200 < 20) == Some(true)
 }
 
 fn run(host: &mut dyn ServerHost, player: PlayerRef, job: &Job) -> Ran {
@@ -356,10 +377,10 @@ fn run(host: &mut dyn ServerHost, player: PlayerRef, job: &Job) -> Ran {
                 return Ran::Done;
             };
             if let Err(e) = vault.returned(uuid, saved.clone()) {
-                if with(|s| s.game.now().is_multiple_of(200)) == Some(true) {
+                if is_time_to_log() {
                     eprintln!("[tournament] {uuid:032x}: return not noted yet: {e}");
                 }
-                return Ran::Later(None);
+                return Ran::Refused(None);
             }
         }
         Job::SetKit => {
@@ -383,8 +404,8 @@ fn run(host: &mut dyn ServerHost, player: PlayerRef, job: &Job) -> Ran {
             }) else {
                 return Ran::Done;
             };
-            if !inside && holds_on_cursor(host, player) {
-                return Ran::Later(Some(CURSOR));
+            if !inside && has_loose_items(host, player) {
+                return Ran::Later(Some(LOOSE));
             }
             let entered = enter(host, player, inside, &setup.kit).and_then(|()| {
                 let spawn = setup.spawns[side].as_ref().ok_or("there is no spawn")?;
@@ -417,8 +438,8 @@ fn run(host: &mut dyn ServerHost, player: PlayerRef, job: &Job) -> Ran {
         }
         Job::Release | Job::Joined => {
             let joined = matches!(job, Job::Joined);
-            if holds_on_cursor(host, player) {
-                return Ran::Later(Some(CURSOR));
+            if has_loose_items(host, player) {
+                return Ran::Later(Some(LOOSE));
             }
             let Some(vault) = with(|s| s.vault.clone()) else {
                 return Ran::Done;
@@ -435,10 +456,10 @@ fn run(host: &mut dyn ServerHost, player: PlayerRef, job: &Job) -> Ran {
                 None => Ok(()),
             });
             if let Err(e) = result {
-                if with(|s| s.game.now().is_multiple_of(200)) == Some(true) {
+                if is_time_to_log() {
                     eprintln!("[tournament] {uuid:032x}: own items not returned yet: {e}");
                 }
-                return Ran::Later(Some("&cYour items can't be returned yet: tell the staff"));
+                return Ran::Refused(Some("&cYour items can't be returned yet: tell the staff"));
             }
             with(|s| {
                 s.inside.remove(&uuid);
@@ -472,9 +493,13 @@ fn enter(
     if !inside {
         let saved = capture(host, player)?;
         let vault = with(|s| s.vault.clone()).ok_or("the server is stopping")?;
-        vault.save(uuid, &saved)?;
-        if let Err(e) = mark(host, player, true) {
-            let _ = std::fs::remove_file(vault.path(uuid));
+        vault.may_save(uuid)?;
+        let entered = vault.save(uuid, &saved);
+        if let Err(e) = entered.and_then(|()| mark(host, player, true)) {
+            // They keep their things. If the file got there all the same, that has to be noted.
+            if vault.may_save(uuid).is_err() {
+                with(|s| s.jobs.insert(0, (uuid, Job::Record(saved))));
+            }
             return Err(e);
         }
         let entity = player.entity().id();

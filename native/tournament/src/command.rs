@@ -143,13 +143,13 @@ fn answer(
         "bracket" => state(|s| Ok(s.game.bracket_lines())),
         "spectate" => spectate(host, you()?),
         "open" => game(&mut |s| {
-            s.setup.ready()?;
+            s.ready()?;
             Ok(s.game.open()?)
         }),
         "start" => {
             let seeds = std::collections::hash_map::RandomState::new();
             game(&mut |s| {
-                s.setup.ready()?;
+                s.ready()?;
                 let mut order = s.game.entrants();
                 order.sort_by_cached_key(|u| seeds.hash_one(u));
                 Ok(s.game.start(&order)?)
